@@ -162,7 +162,7 @@ import {
     statementLabel,
     type Statement,
 } from '@/utils/sql';
-import type {DialectInput} from '@/utils/sqlSplitter';
+import {findNextStatementStart, optionsFor, type DialectInput} from '@/utils/sqlSplitter';
 import {resolveSqlSyntax} from '@/utils/sqlSyntax';
 import {canStripSqlComments, stripSqlComments} from '@/utils/stripSqlComments';
 import {resolveRunTarget, type RunContext} from '@/utils/runTarget';
@@ -2911,6 +2911,40 @@ export const Editor = ({commandScopeId}: EditorProps) => {
         }
     }, [activeTab, activeDialect, runQuery, runMultipleQueries, settings.runStatementUnderCursor]);
 
+    // Runs the statement under the cursor through the same runQuery path as
+    // Run statement (which applies the query guard and confirmations), then
+    // steps the cursor to the next statement so a script can be walked
+    // through from the keyboard. On the last statement the cursor stays put.
+    const handleRunStatementAndAdvance = useCallback(() => {
+        if (!activeTab || !activeConnectionId) return;
+        // runQuery lets a second run start while one is in flight, so a quick
+        // second press would send the next statement before the previous one
+        // returned. Wait for it, as the palette does for its run commands.
+        if (activeTab.isLoading) return;
+        const editor = editorsRef.current[activeTab.id];
+        const model = editor?.getModel();
+        const position = editor?.getPosition();
+        if (!editor || !model || !position) return;
+
+        const sql = model.getValue();
+        const statements = splitBatches(sql, activeDialect);
+        const offset = model.getOffsetAt(position);
+        const statement = findStatementAtOffset(statements, offset);
+        if (!statement) return;
+        runQuery(statement.text, 1);
+
+        const nextStart = findNextStatementStart(
+            sql,
+            statements,
+            offset,
+            optionsFor(activeDialect),
+        );
+        if (nextStart === undefined) return;
+        const nextPosition = model.getPositionAt(nextStart);
+        editor.setPosition(nextPosition);
+        editor.revealPositionInCenterIfOutsideViewport(nextPosition);
+    }, [activeTab, activeConnectionId, activeDialect, runQuery]);
+
     const getEditorCommands = useCallback<NonNullable<CommandScope['getEditorCommands']>>(() => {
         if (!activeTab) return null;
 
@@ -2926,6 +2960,7 @@ export const Editor = ({commandScopeId}: EditorProps) => {
             aiEnabled: settings.aiEnabled === true,
             labels: {
                 run: runLabel,
+                runStatementAndAdvance: t('editor.runStatementAndAdvance'),
                 runAll: t('editor.runAll'),
                 saveSqlFile: t('editor.saveSqlFile'),
                 closeTab: t('editor.closeTab'),
@@ -2934,6 +2969,7 @@ export const Editor = ({commandScopeId}: EditorProps) => {
             },
             actions: {
                 run: handleRunButton,
+                runStatementAndAdvance: handleRunStatementAndAdvance,
                 runAll: handleRunAll,
                 saveSqlFile: () => handleSaveSqlFile(activeTab),
                 closeTab: () => handleCloseTab(activeTab.id),
@@ -2952,6 +2988,7 @@ export const Editor = ({commandScopeId}: EditorProps) => {
         handleCloseTab,
         handleRunAll,
         handleRunButton,
+        handleRunStatementAndAdvance,
         handleSaveSqlFile,
         runLabel,
         settings.aiEnabled,
@@ -6296,6 +6333,7 @@ export const Editor = ({commandScopeId}: EditorProps) => {
                                 }}
                                 onRun={handleRunButton}
                                 onRunAll={handleRunAll}
+                                onRunStatementAndAdvance={handleRunStatementAndAdvance}
                                 onRunContextChange={isActive ? handleRunContextChange : undefined}
                                 onMount={(editor, monaco) =>
                                     handleEditorMount(editor, monaco, tab.id)
