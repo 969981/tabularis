@@ -106,6 +106,9 @@ import {
     type RangeExtendKey,
     getFrozenFirstColumnLayout,
     FROZEN_HEADER_CELL_CLASS,
+    summarizeSelection,
+    countSelectionSummaryCandidateCells,
+    MAX_SELECTION_SUMMARY_CELLS,
 } from '@/utils/dataGrid';
 import {isTypingTarget} from '@/utils/keyboardEvents';
 import {getSortButtonAction} from '@/utils/tableToolbar';
@@ -1086,6 +1089,145 @@ export const DataGrid = React.memo(function DataGrid({
         [columns, pkIndexMaps, pkColumns, pendingChanges],
     );
 
+    const selectionSummary = useMemo(() => {
+        const range =
+            cellRange &&
+            cellRange.minRow >= 0 &&
+            cellRange.maxRow < mergedRows.length &&
+            cellRange.minCol >= 0 &&
+            cellRange.maxCol < columns.length
+                ? cellRange
+                : null;
+        if (!range && selectedRowIndices.size === 0 && selectedColIndices.size === 0) return null;
+        const candidateCellCount = countSelectionSummaryCandidateCells({
+            rowCount: mergedRows.length,
+            columnCount: columns.length,
+            visibleColumnIndices: visibleColIndices,
+            hiddenColumnIndices: hiddenColIndices,
+            selectedRowIndices,
+            selectedColumnIndices: selectedColIndices,
+            cellRange: range,
+        });
+        if (candidateCellCount < 2 || candidateCellCount > MAX_SELECTION_SUMMARY_CELLS) {
+            return null;
+        }
+
+        const values: unknown[] = [];
+        const columnTypes: (string | undefined)[] = [];
+        const rowPkValues: (string | null | undefined)[] = [];
+        const addCell = (rowIndex: number, colIndex: number) => {
+            if (hiddenColIndices.has(colIndex) || isCellMasked(rowIndex, colIndex)) return;
+            const mergedRow = mergedRows[rowIndex];
+            const columnName = columns[colIndex];
+            if (!mergedRow || columnName === undefined) return;
+
+            let value = mergedRow.rowData[colIndex];
+            if (mergedRow.type === 'existing') {
+                let pkVal = rowPkValues[rowIndex];
+                if (pkVal === undefined) {
+                    pkVal =
+                        pkIndexMaps.length > 0 && pkColumns
+                            ? serializePkKey(buildPkMap(pkColumns, mergedRow.rowData, pkIndexMaps))
+                            : null;
+                    rowPkValues[rowIndex] = pkVal;
+                }
+                value = resolveExistingCellDisplay(value, pkVal, pkColumns, pendingChanges, {
+                    colName: columnName,
+                    autoIncrementColumns,
+                    defaultValueColumns,
+                    nullableColumns,
+                }).displayValue;
+            }
+
+            values.push(value);
+            columnTypes.push(columnTypeMap?.get(columnName));
+        };
+
+        const selectedRows = Array.from(selectedRowIndices).filter(
+            (rowIndex) => rowIndex >= 0 && rowIndex < mergedRows.length,
+        );
+        const selectedColumns = Array.from(selectedColIndices).filter(
+            (colIndex) =>
+                colIndex >= 0 && colIndex < columns.length && !hiddenColIndices.has(colIndex),
+        );
+        const visibleColumnLowerBound = (target: number) => {
+            let low = 0;
+            let high = visibleColIndices.length;
+            while (low < high) {
+                const middle = Math.floor((low + high) / 2);
+                if (visibleColIndices[middle] < target) low = middle + 1;
+                else high = middle;
+            }
+            return low;
+        };
+        const rangeStart = range ? visibleColumnLowerBound(range.minCol) : 0;
+        const rangeEnd = range ? visibleColumnLowerBound(range.maxCol + 1) : 0;
+        const rangeVisibleColumns = range ? visibleColIndices.slice(rangeStart, rangeEnd) : [];
+        const hasSelectedRowInRange =
+            range &&
+            selectedRows.some((rowIndex) => rowIndex >= range.minRow && rowIndex <= range.maxRow);
+        const visibleColumnsOutsideRange = !range
+            ? visibleColIndices
+            : hasSelectedRowInRange
+              ? [...visibleColIndices.slice(0, rangeStart), ...visibleColIndices.slice(rangeEnd)]
+              : [];
+
+        if (range) {
+            for (let rowIndex = range.minRow; rowIndex <= range.maxRow; rowIndex++) {
+                for (const colIndex of rangeVisibleColumns) {
+                    addCell(rowIndex, colIndex);
+                }
+            }
+        }
+        for (const rowIndex of selectedRows) {
+            const columnsToVisit =
+                range && rowIndex >= range.minRow && rowIndex <= range.maxRow
+                    ? visibleColumnsOutsideRange
+                    : visibleColIndices;
+            for (const colIndex of columnsToVisit) {
+                addCell(rowIndex, colIndex);
+            }
+        }
+        if (selectedColumns.length > 0) {
+            const unselectedRows: number[] = [];
+            const unselectedRowsOutsideRange: number[] = [];
+            for (let rowIndex = 0; rowIndex < mergedRows.length; rowIndex++) {
+                if (selectedRowIndices.has(rowIndex)) continue;
+                unselectedRows.push(rowIndex);
+                if (!range || rowIndex < range.minRow || rowIndex > range.maxRow) {
+                    unselectedRowsOutsideRange.push(rowIndex);
+                }
+            }
+            for (const colIndex of selectedColumns) {
+                const rowsToVisit =
+                    range && colIndex >= range.minCol && colIndex <= range.maxCol
+                        ? unselectedRowsOutsideRange
+                        : unselectedRows;
+                for (const rowIndex of rowsToVisit) {
+                    addCell(rowIndex, colIndex);
+                }
+            }
+        }
+
+        return values.length >= 2 ? summarizeSelection(values, columnTypes) : null;
+    }, [
+        cellRange,
+        selectedRowIndices,
+        selectedColIndices,
+        mergedRows,
+        columns,
+        visibleColIndices,
+        hiddenColIndices,
+        isCellMasked,
+        columnTypeMap,
+        pkIndexMaps,
+        pkColumns,
+        pendingChanges,
+        autoIncrementColumns,
+        defaultValueColumns,
+        nullableColumns,
+    ]);
+
     // Keep the sidebar's onChangeRef always pointing at the latest logic.
     // This avoids storing stale closures in context state.
     useEffect(() => {
@@ -1739,6 +1881,8 @@ export const DataGrid = React.memo(function DataGrid({
     );
 
     const parentRef = useRef<HTMLDivElement>(null);
+    const gridActivityRef = useRef<HTMLDivElement>(null);
+    const isActiveGridPasteRef = useRef(false);
     // Tracks whether this grid was the last one interacted with, so
     // document-level shortcuts (Cmd/Ctrl+A) only act on the active grid when
     // several grids are mounted (e.g. multi-result panels).
@@ -2953,6 +3097,8 @@ export const DataGrid = React.memo(function DataGrid({
     const pasteFromClipboard = useCallback(
         async (anchorOverride?: {rowIndex: number; colIndex: number}) => {
             if (readonlyProp) return;
+            const pasteOwner = gridActivityRef.current;
+            if (!pasteOwner) return;
             const rowSelectionAnchor =
                 selectedRowIndices.size > 0
                     ? {rowIndex: Math.min(...selectedRowIndices), colIndex: 0}
@@ -2970,6 +3116,7 @@ export const DataGrid = React.memo(function DataGrid({
                 showToast(t('dataGrid.pasteReadFailed'), {kind: 'error'});
                 return;
             }
+            if (gridActivityRef.current !== pasteOwner) return;
             if (!text) return;
 
             // The pasted cells are laid out over the visible columns only, so a
@@ -3098,7 +3245,10 @@ export const DataGrid = React.memo(function DataGrid({
     // every mounted grid at once.
     useEffect(() => {
         const handleMouseDown = (e: MouseEvent) => {
-            isActiveGridRef.current = !!parentRef.current?.contains(e.target as Node);
+            const target = e.target as Node;
+            const findBar = target instanceof Element && !!target.closest('[role="search"]');
+            isActiveGridRef.current = !!gridActivityRef.current?.contains(target) && !findBar;
+            isActiveGridPasteRef.current = !!parentRef.current?.contains(target);
         };
         document.addEventListener('mousedown', handleMouseDown);
         return () => document.removeEventListener('mousedown', handleMouseDown);
@@ -3587,7 +3737,7 @@ export const DataGrid = React.memo(function DataGrid({
                     !editingCell &&
                     !isEditableTarget &&
                     !readonlyProp &&
-                    isActiveGridRef.current &&
+                    isActiveGridPasteRef.current &&
                     (cellRange || focusedCell || selectedRowIndices.size > 0)
                 ) {
                     e.preventDefault();
@@ -3971,7 +4121,7 @@ export const DataGrid = React.memo(function DataGrid({
             : 0;
 
     return (
-        <div className="h-full flex flex-col">
+        <div ref={gridActivityRef} className="h-full min-h-0 flex flex-col">
             {jumpToColumnOpen && (
                 <JumpToColumnModal
                     isOpen
@@ -4027,7 +4177,7 @@ export const DataGrid = React.memo(function DataGrid({
                 tabIndex={0}
                 onKeyDown={handleGridKeyDown}
                 onScroll={handleScroll}
-                className="h-full overflow-auto border border-default rounded bg-elevated relative focus:outline-none focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus"
+                className="flex-1 min-h-0 overflow-auto border border-default rounded bg-elevated relative focus:outline-none focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus"
                 style={
                     transposed
                         ? {
@@ -4950,17 +5100,26 @@ export const DataGrid = React.memo(function DataGrid({
                                     {
                                         label: t('dataGrid.upperCase'),
                                         icon: CaseUpper,
-                                        action: runBulkEdit({kind: 'changeCase', mode: 'upper'}),
+                                        action: runBulkEdit({
+                                            kind: 'changeCase',
+                                            mode: 'upper',
+                                        }),
                                     },
                                     {
                                         label: t('dataGrid.lowerCase'),
                                         icon: CaseLower,
-                                        action: runBulkEdit({kind: 'changeCase', mode: 'lower'}),
+                                        action: runBulkEdit({
+                                            kind: 'changeCase',
+                                            mode: 'lower',
+                                        }),
                                     },
                                     {
                                         label: t('dataGrid.titleCase'),
                                         icon: CaseSensitive,
-                                        action: runBulkEdit({kind: 'changeCase', mode: 'title'}),
+                                        action: runBulkEdit({
+                                            kind: 'changeCase',
+                                            mode: 'title',
+                                        }),
                                     },
                                 ],
                             });
@@ -5228,6 +5387,62 @@ export const DataGrid = React.memo(function DataGrid({
 
                 {/* Row Editor Sidebar is now rendered in the RightSidebar layout component */}
             </div>
+            {selectionSummary && (
+                <div
+                    className="shrink-0 min-h-8 border-t border-default bg-elevated px-2 py-1 flex items-center gap-1 overflow-x-auto text-xs text-secondary"
+                    role="group"
+                    aria-label={t('dataGrid.selectionSummary')}
+                >
+                    <button
+                        type="button"
+                        onClick={() =>
+                            void copyToClipboard(
+                                String(selectionSummary.count),
+                                t('dataGrid.copied'),
+                            )
+                        }
+                        aria-label={t('dataGrid.selectionCopy', {
+                            label: t('dataGrid.selectionCount'),
+                            value: String(selectionSummary.count),
+                        })}
+                        className="inline-flex items-center gap-1 shrink-0 rounded px-1.5 py-0.5 hover:bg-surface-secondary focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+                    >
+                        <span>{t('dataGrid.selectionCount')}</span>
+                        <span className="font-mono text-primary">{selectionSummary.count}</span>
+                    </button>
+                    {selectionSummary.sum !== null && (
+                        <>
+                            {[
+                                ['selectionSum', selectionSummary.sum],
+                                ['selectionAverage', selectionSummary.average],
+                                ['selectionMinimum', selectionSummary.minimum],
+                                ['selectionMaximum', selectionSummary.maximum],
+                            ].map(([key, value]) =>
+                                value ? (
+                                    <button
+                                        key={key}
+                                        type="button"
+                                        onClick={() =>
+                                            void copyToClipboard(
+                                                String(value),
+                                                t('dataGrid.copied'),
+                                            )
+                                        }
+                                        aria-label={t('dataGrid.selectionCopy', {
+                                            label: t(`dataGrid.${key}`),
+                                            value,
+                                        })}
+                                        className="inline-flex items-center gap-1 shrink-0 rounded px-1.5 py-0.5 hover:bg-surface-secondary focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+                                    >
+                                        <span>{t(`dataGrid.${key}`)}</span>
+                                        <span className="font-mono text-primary">{value}</span>
+                                    </button>
+                                ) : null,
+                            )}
+                        </>
+                    )}
+                </div>
+            )}
         </div>
     );
 });
